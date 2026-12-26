@@ -89,11 +89,7 @@ directory suffixed with `.app`, an `Info.plist` and a binary.
 
 The simplest manifest(`Info.plist`) I've found is:
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/RustApp.app/Info.plist",
-    source_type="xml"
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/RustApp.app/Info.plist" source_type="xml" /> }}
 
 The key parts here are `CFBundleExecutable` as `use-objc2-xc-ui-automation`
 which is the executable and `CFBundleIdentifier` as `com.simlay.net.Dinghy`
@@ -102,13 +98,7 @@ com.simlay.net.Dinghy`.
 
 Given that bundling is a post-`cargo build` step, I wrap this in a `Makefile`:
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/Makefile",
-    source_type="Makefile",
-    start_line=1,
-    end_line=16
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/Makefile" source_type="Makefile" start_line={1} end_line={16} /> }}
 
 Here, `make run` will run `cargo build`, copy the executable, put it in the
 expected location, install and launch it in the iPhone 16e simulator. (The
@@ -129,13 +119,7 @@ Hello, world!
 It's a little out of scope for this post but the smallest "app" I've found for
 this to be a single view that's just a `UITextField`.
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/src/main.rs",
-    source_type="rust",
-    start_line=1,
-    end_line=69
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/src/main.rs" source_type="rust" start_line={1} end_line={69} /> }}
 
 The thing missing in this file is the definition of `set_llvm_profile_write`
 which is covered in the code coverage section below.
@@ -154,11 +138,7 @@ To use the XCTest and XCUIAutomation from rust you declare the class and use
         `__llvm_profile_write_file` for code coverage).
 
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/ui_tests/src/main.rs",
-    source_type="rust"
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/ui_tests/src/main.rs" source_type="rust" /> }}
 
 # Bundling the XCTests
 
@@ -214,13 +194,7 @@ into the `RustUITests.app/Frameworks` directory
 * Launch the `RustUITests` app with `SIMCTL_CHILD_LLVM_PROFILE_FILE=`
 and `SIMCTL_CHILD_DINGHY_LLVM_PROFILE_FILE` to enable code coverage.
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/Makefile",
-    source_type="make",
-    start_line=25,
-    end_line=67
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/Makefile" source_type="make" start_line={25} end_line={67} /> }}
 
 Throw this all together and `make ui-tests-run` should bundle up both apps,
       install them into the simulator, and run the XCTests. Generally, after
@@ -253,22 +227,11 @@ handler for `UIApplicationDidEnterBackgroundNotification` to call
 backgrounded, it writes the profile file to `LLVM_PROFILE_FILE`.
 
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/src/main.rs",
-    source_type="rust",
-    start_line=71
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/src/main.rs" source_type="rust" start_line={71} /> }}
 
 With that in mind, we can make the `ui-tests-cov` just depend on `ui-tests-run`.
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/Makefile",
-    source_type="make",
-    start_line=69,
-    end_line=89
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/Makefile" source_type="make" start_line={69} end_line={89} /> }}
 
 Assuming you've got the `genhtml` installed, this will generate a coverage
 report html in `target/cov/index.html`.
@@ -281,11 +244,7 @@ The `build.rs` is something you'll probably copy from somewhere else (just like
 frameworks. Also because this requires the `ui_tests` to be in it's own crate
 in the workspace.
 
-{{ source_code(
-    path="code/2026-01-use-objc2-xc-ui-automation/ui_tests/build.rs",
-    source_type="rust"
-    )
-}}
+{{ <source_code path="code/2026-01-use-objc2-xc-ui-automation/ui_tests/build.rs" source_type="rust" /> }}
 
 # Caveats
 

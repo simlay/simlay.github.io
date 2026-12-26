@@ -1,0 +1,14 @@
+{%- component source_code(path, source_type, start_line=none, end_line=none) -%}
+{% set data = load_data(path=path, format="plain") -%}
+{% set lines = data | split(pat="\n") -%}
+```{{ source_type }}
+{% if start_line or end_line -%}
+{% for line in lines -%}
+{%- if (start_line is none or loop.index0 >= start_line) and (end_line is none or loop.index0 < end_line) %}{{ line }}
+{% endif -%}
+{%- endfor -%}
+{% else -%}
+{{ data | trim }}
+{% endif -%}
+```
+{%- endcomponent -%}
