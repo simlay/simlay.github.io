@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+    <title>Writing iOS XCTests in Rust - Sebastian Imlay</title>
+    
+    <meta http-equiv="content-type" content="text/html; charset=utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1"><meta name="description" content="The home of simlay.net Writing iOS XCTests in Rust Use objc2-xc-ui-test, objc2-xc-test to test and iOS app as well as get code coverage reports."/><meta property="og:title" content="simlay -&nbsp;Writing iOS XCTests in Rust" />
+    <meta property="og:type" content="website"/><meta property="og:url" content="https://simlay.net/posts/2026-01-rust-xctesting/"/><meta property="og:description" content="Use objc2-xc-ui-test, objc2-xc-test to test and iOS app as well as get code coverage reports."/><meta property="og:image" content="https://simlay.net/simlay.png"/><link rel="preload" href="https://simlay.net/assets/fonts/FiraCode-Regular.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+    <link rel="preload" href="https://simlay.net/assets/fonts/FiraCode-Bold.woff2" as="font" type="font/woff2" crossorigin="anonymous"><link rel="stylesheet" href="https://simlay.net/style.css?h=97e262212a0704163528">
+    <link rel="stylesheet" href="https://simlay.net/color/blue.css?h=43198b832df0f2b5f2cf"><link rel="apple-touch-icon" sizes="180x180" href="https://simlay.net/apple-touch-icon.png">
+        <link rel="icon" type="image/png" sizes="32x32" href="https://simlay.net/favicon-32x32.png">
+        <link rel="icon" type="image/png" sizes="16x16" href="https://simlay.net/favicon-16x16.png"><!-- Google Analytics -->
+        <script async src="https://www.googletagmanager.com/gtag/js?id=UA-44653605-1"></script>
+        <script>
+            window.dataLayer = window.dataLayer || [];
+            function gtag(){dataLayer.push(arguments);}
+            gtag('js', new Date());
+            gtag('config', 'UA-44653605-1');
+        </script>
+    </head>
+    <body>
+        <div class="container"><header class="header">
+    <div class="header__inner">
+        <div class="header__logo">
+            <a href="https://simlay.net">
+    <div class="logo">
+        simlay
+    </div>
+</a>
+        </div>
+        <div class="menu-trigger">menu</div>
+    </div>
+    <nav class="menu">
+        <ul class="menu__inner menu__inner--desktop">
+            
+            
+        <li>
+            <a href="
+        https://simlay.net/me
+    ">me</a>
+        </li></ul>
+
+        <ul class="menu__inner menu__inner--mobile">
+            
+        <li>
+            <a href="
+        https://simlay.net/me
+    ">me</a>
+        </li>
+        </ul>
+    </nav>
+    </header><div class="content"><article class="post">
+        <header>
+            <h1 class="post-title">
+                <a href="https://simlay.net/posts/2026-01-rust-xctesting/">Writing iOS XCTests in Rust</a>
+            </h1>
+            <div class="post-meta">
+        <span class="post-date">2026.01.28
+                </span>
+
+        <span class="post-author"></span>
+
+        
+    </div>
+            </header><h1 id="introduction">Introduction<a class="zola-anchor" href="#introduction" aria-label="Anchor link for: introduction">§</a>
+</h1>
+<p>In this post, I'll briefly show how to bundle a rust binary into an iOS app as
+well as the complexities of bundling a XCTest app written in rust. I can't say
+that this should be used in production. I only figured out how to do this a
+few months ago (~November 2025) so this might be a brittle setup.</p>
+<p>I'll also briefly touch on how to get code coverage reports via the XCTest and
+App itself.</p>
+<p>The code here is available in <a rel="external" href="https://github.com/simlay/simlay.github.io/tree/master/code/2026-01-use-objc2-xc-ui-automation"><code>code</code> subdirectory of this
+repo</a>
+if you want to use it.</p>
+<p>Running the stuff from this post requires:</p>
+<ul>
+<li>xcode installed</li>
+<li>the iphone SDK tooling installed</li>
+<li>rust installed along with the <code>aarch64-apple-ios-sim</code> target</li>
+<li>Starting the <code>iPhone 16e</code> simulator.</li>
+</ul>
+<p>This post is best viewed on desktop.</p>
+<h1 id="background">Background<a class="zola-anchor" href="#background" aria-label="Anchor link for: background">§</a>
+</h1>
+<p>While <code>XCTest</code> has been around since <a rel="external" href="https://developer.apple.com/documentation/xctest">Xcode
+5</a>, <code>XCUIAutomation</code> wasn't
+it's own framework nor in the public framework list until <a rel="external" href="https://developer.apple.com/documentation/xcode-release-notes/xcode-16_3-release-notes#Testing-and-Automation">Xcode
+16.3</a>.
+When it was added as a public API (rather than private), this change enabled
+<a rel="external" href="https://github.com/madsmtm/objc2">objc2</a> to generate bindings for
+<a rel="external" href="https://crates.io/crates/objc2-xc-test"><code>objc2-xc-test</code></a> and
+<a rel="external" href="https://crates.io/crates/objc2-xc-ui-automation"><code>objc2-xc-ui-automation</code></a>.
+These two rust crates call into the Objective-C APIs for <code>XCTest</code> and
+<code>XCUIAutomation</code>.</p>
+<p>I don't believe it's very well documented how an XCTest app is ran. What I can
+say is that it's packaged similar to a regular iOS app but the executable is
+either derived from or is the <code>XCTRunner</code> which I've shown here. I hypothesize
+that this executable looks for things that derive from the Objective-C <code>XCTest</code>
+class. Later in this post you'll see a <code>#[ctor::ctor]</code> around a function that
+just calls <code>let _ = TestCase::class();</code></p>
+<p>This is more or less the architecture. RustApp is the app we're testing
+against and RustUITests is the app doing the testing/automating.</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="plain"><span class="giallo-l"><span>|-----------------|                                         |-----------------|</span></span>
+<span class="giallo-l"><span>|                 |             app.launch()                |                 |</span></span>
+<span class="giallo-l"><span>|  RustUITests    |                 -&gt;                      |     RustApp     |</span></span>
+<span class="giallo-l"><span>|                 |             app.state()                 |                 |</span></span>
+<span class="giallo-l"><span>|-----------------|                                         |-----------------|</span></span></code></pre>
+<p>Then to do an action it's something like:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="plain"><span class="giallo-l"><span>|-----------------|                                         |-----------------|</span></span>
+<span class="giallo-l"><span>|                 |  let input = app.textFields().element() |     No text     |</span></span>
+<span class="giallo-l"><span>|  RustUITests    |                -&gt;                       |     RustApp     |</span></span>
+<span class="giallo-l"><span>|                 |            input.tap()                  |   Now has text  |</span></span>
+<span class="giallo-l"><span>|-----------------|     input.typeText(foo_ns_string);      |-----------------|</span></span></code></pre>
+<p>In theory, one could be writing these UI Tests against a react-native app rather
+than a Rust <code>objc2-ui-kit</code> app.</p>
+<p>Note: These bindings are generated based on <a rel="external" href="https://github.com/madsmtm/objc2/issues/408">targeting macOS for
+now</a>. <a rel="external" href="https://github.com/madsmtm/objc2/pull/809">Various work arounds for
+some calls have been added</a>. For
+this reason, the examples here are using a <code>[patch.crate-io]</code> for the objc2
+crates. This also enables us to a nicer/not-yet-released <code>declare_class!</code> macro
+from <code>objc2</code></p>
+<h1 id="rust-ios-app-bundling-hacks">Rust iOS app bundling hacks<a class="zola-anchor" href="#rust-ios-app-bundling-hacks" aria-label="Anchor link for: rust-ios-app-bundling-hacks">§</a>
+</h1>
+<p>In my previous post about <a href="/posts/rust-target-runner-for-ios/">using a target runner for
+ios</a>, the bulk of the exercise was about
+just bundling a rust executable into an iOS app. In short, an iOS app is a
+directory suffixed with <code>.app</code>, an <code>Info.plist</code> and a binary.</p>
+<p>The simplest manifest(<code>Info.plist</code>) I've found is:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="xml"><span class="giallo-l"><span>&lt;?</span><span style="color: light-dark(#22863A, #85E89D);">xml</span><span style="color: light-dark(#6F42C1, #B392F0);"> version</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">1.0</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#6F42C1, #B392F0);"> encoding</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">UTF-8</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>?&gt;</span></span>
+<span class="giallo-l"><span>&lt;!</span><span style="color: light-dark(#D73A49, #F97583);">DOCTYPE</span><span style="color: light-dark(#005CC5, #79B8FF);"> plist</span><span> PUBLIC &quot;-//Apple//DTD PLIST 1.0//EN&quot; &quot;http://www.apple.com/DTDs/PropertyList-1.0.dtd&quot;</span><span>&gt;</span></span>
+<span class="giallo-l"><span>&lt;</span><span style="color: light-dark(#22863A, #85E89D);">plist</span><span style="color: light-dark(#6F42C1, #B392F0);"> version</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">1.0</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>&gt;</span></span>
+<span class="giallo-l"><span>&lt;</span><span style="color: light-dark(#22863A, #85E89D);">dict</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span><span>CFBundleExecutable</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span><span>use-objc2-xc-ui-automation</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span><span>CFBundleIdentifier</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span><span>com.simlay.net.Dinghy</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span><span>CFBundleName</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span><span>RustWrapper</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span><span>CFBundleShortVersionString</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span><span>arm64</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span><span>CFBundleVersion</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span><span>arm64</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span><span>UILaunchStoryboardName</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">key</span><span>&gt;</span></span>
+<span class="giallo-l"><span>	&lt;</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">string</span><span>&gt;</span></span>
+<span class="giallo-l"><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">dict</span><span>&gt;</span></span>
+<span class="giallo-l"><span>&lt;/</span><span style="color: light-dark(#22863A, #85E89D);">plist</span><span>&gt;</span></span></code></pre>
+<p>The key parts here are <code>CFBundleExecutable</code> as <code>use-objc2-xc-ui-automation</code>
+which is the executable and <code>CFBundleIdentifier</code> as <code>com.simlay.net.Dinghy</code>
+which is the identifier when launching the app via <code>simctl launch booted com.simlay.net.Dinghy</code>.</p>
+<p>Given that bundling is a post-<code>cargo build</code> step, I wrap this in a <code>Makefile</code>:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="make"><span class="giallo-l"><span>EMULATOR</span><span>=</span><span>&#39;iPhone 16e&#39;</span></span>
+<span class="giallo-l"><span>WRAPPER_ID</span><span>=</span><span>com.simlay.net.Dinghy</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">build</span><span>:</span></span>
+<span class="giallo-l"><span>	cargo build --target aarch64-apple-ios-sim --all --all-target</span><span>s</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">bundle</span><span>:</span><span> build</span></span>
+<span class="giallo-l"><span>	cp ./target/aarch64-apple-ios-sim/debug/use-objc2-xc-ui-automation ./RustApp.app</span><span>/</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">install</span><span>:</span><span> bundle</span></span>
+<span class="giallo-l"><span>	xcrun simctl install </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>EMULATOR</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> ./RustApp.app</span><span>/</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">run</span><span>:</span><span> install</span></span>
+<span class="giallo-l"><span>	xcrun simctl launch --console --terminate-running-process </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>EMULATOR</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>WRAPPER_ID</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"></span></code></pre>
+<p>Here, <code>make run</code> will run <code>cargo build</code>, copy the executable, put it in the
+expected location, install and launch it in the iPhone 16e simulator. (The
+simulator is expected to be booted up).</p>
+<p>This should output:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="plain"><span class="giallo-l"><span>$ make run</span></span>
+<span class="giallo-l"><span>cargo build --target aarch64-apple-ios-sim --all --all-targets</span></span>
+<span class="giallo-l"><span>    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s</span></span>
+<span class="giallo-l"><span>cp ./target/aarch64-apple-ios-sim/debug/use-objc2-xc-ui-automation ./RustApp.app/</span></span>
+<span class="giallo-l"><span>xcrun simctl install &#39;iPhone 16e&#39; ./RustApp.app/</span></span>
+<span class="giallo-l"><span>xcrun simctl launch --console --terminate-running-process &#39;iPhone 16e&#39; com.simlay.net.Dinghy</span></span>
+<span class="giallo-l"><span>com.simlay.net.Dinghy: 74660</span></span>
+<span class="giallo-l"><span>Hello, world!</span></span></code></pre>
+<p>It's a little out of scope for this post but the smallest "app" I've found for
+this to be a single view that's just a <code>UITextField</code>.</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="rust"><span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span></span>
+<span class="giallo-l"><span>    define_class</span><span>,</span><span> msg_send</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    rc</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span><span style="color: light-dark(#6F42C1, #B392F0);">Allocated</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> Retained</span><span>}</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    runtime</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">AnyObject</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    ClassType</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> Ivars</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadMarker</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadOnly</span><span>,</span></span>
+<span class="giallo-l"><span>}</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span><span style="color: light-dark(#6F42C1, #B392F0);">NSDictionary</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSObject</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSObjectProtocol</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSString</span><span>}</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_ui_kit</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    UIApplication</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIApplicationDelegate</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIApplicationLaunchOptionsKey</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIScreen</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> UITextField</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    UIViewController</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIWindow</span><span>,</span></span>
+<span class="giallo-l"><span>}</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">define_class!</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> SAFETY:</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> - `NSObject` does not have any subclassing requirements.</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> - `AppDelegate` does not implement `Drop`.</span></span>
+<span class="giallo-l"><span>    #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>super</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">NSObject</span><span>)</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span>    #</span><span>[</span><span>thread_kind </span><span style="color: light-dark(#D73A49, #F97583);">=</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadOnly</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    struct</span><span style="color: light-dark(#6F42C1, #B392F0);"> AppDelegate</span><span> {</span></span>
+<span class="giallo-l"><span>        window</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">cell</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">RefCell</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">Option</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">Retained</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">UIWindow</span><span>&gt;</span><span>&gt;</span><span>&gt;</span><span>,</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    impl</span><span style="color: light-dark(#6F42C1, #B392F0);"> AppDelegate</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">        //</span><span style="color: light-dark(#6A737D, #6A737D);"> Called by `UIApplication::main`.</span></span>
+<span class="giallo-l"><span>        #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>method_id</span><span>(</span><span>init</span><span>)</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> init</span><span>(</span><span>this</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#6F42C1, #B392F0);"> Allocated</span><span>&lt;</span><span style="color: light-dark(#005CC5, #79B8FF);">Self</span><span>&gt;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> -&gt;</span><span style="color: light-dark(#6F42C1, #B392F0);"> Retained</span><span>&lt;</span><span style="color: light-dark(#005CC5, #79B8FF);">Self</span><span>&gt;</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> this</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> this</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">set_ivars</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">Ivars</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>&lt;</span><span style="color: light-dark(#005CC5, #79B8FF);">Self</span><span>&gt;</span><span> {</span></span>
+<span class="giallo-l"><span>                window</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">cell</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">RefCell</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">None</span><span>)</span><span>,</span></span>
+<span class="giallo-l"><span>            }</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            unsafe</span><span> {</span><span style="color: light-dark(#6F42C1, #B392F0);"> msg_send!</span><span>[</span><span style="color: light-dark(#005CC5, #79B8FF);">super</span><span>(</span><span>this</span><span>)</span><span>,</span><span> init</span><span>]</span><span> }</span></span>
+<span class="giallo-l"><span>        }</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    unsafe</span><span style="color: light-dark(#D73A49, #F97583);"> impl</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSObjectProtocol</span><span style="color: light-dark(#D73A49, #F97583);"> for</span><span style="color: light-dark(#6F42C1, #B392F0);"> AppDelegate</span><span> {</span><span>}</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    unsafe</span><span style="color: light-dark(#D73A49, #F97583);"> impl</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIApplicationDelegate</span><span style="color: light-dark(#D73A49, #F97583);"> for</span><span style="color: light-dark(#6F42C1, #B392F0);"> AppDelegate</span><span> {</span></span>
+<span class="giallo-l"><span>        #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>method</span><span>(</span><span>application</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span>didFinishLaunchingWithOptions</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span>)</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        unsafe</span><span style="color: light-dark(#D73A49, #F97583);"> fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> did_finish_launching_with_options</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            &amp;</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span>,</span></span>
+<span class="giallo-l"><span>            application</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#D73A49, #F97583);"> &amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">UIApplication</span><span>,</span></span>
+<span class="giallo-l"><span>            launch_options</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#6F42C1, #B392F0);"> Option</span><span>&lt;</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSDictionary</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">UIApplicationLaunchOptionsKey</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> AnyObject</span><span>&gt;</span><span>&gt;</span><span>,</span></span>
+<span class="giallo-l"><span>        )</span><span style="color: light-dark(#D73A49, #F97583);"> -&gt;</span><span style="color: light-dark(#6F42C1, #B392F0);"> bool</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> mtm</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadMarker</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">expect</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">Failed to get mtm</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> window</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIWindow</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span>mtm</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            window</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">setFrame</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">UIScreen</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">mainScreen</span><span>(</span><span>mtm</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">bounds</span><span>(</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            window</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">makeKeyAndVisible</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            *</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">window</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">borrow_mut</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> Some</span><span>(</span><span>window</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> view_controller</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> UIViewController</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span>mtm</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> text_field</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> UITextField</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span>mtm</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            text_field</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">setText</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">Some</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_str</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">THIS IS THE DEFAULT TEXT</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#005CC5, #79B8FF);">            self</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">window</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">borrow</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">as_ref</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">setRootViewController</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">Some</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span>view_controller</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            view_controller</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">setView</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">Some</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span>text_field</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            text_field</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">setBackgroundColor</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">Some</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_ui_kit</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">UIColor</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">whiteColor</span><span>(</span><span>)</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#005CC5, #79B8FF);">            true</span></span>
+<span class="giallo-l"><span>        }</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> main</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    set_llvm_profile_write</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">Hello, World!</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> mtm</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadMarker</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> delegate_class</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSString</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_class</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">AppDelegate</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">class</span><span>(</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    UIApplication</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">main</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">None</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> Some</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span>delegate_class</span><span>)</span><span>,</span><span> mtm</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>}</span></span></code></pre>
+<p>The thing missing in this file is the definition of <code>set_llvm_profile_write</code>
+which is covered in the code coverage section below.</p>
+<h1 id="using-objc2-xc-test-and-objc2-xc-ui-automation">Using <code>objc2-xc-test</code> and <code>objc2-xc-ui-automation</code><a class="zola-anchor" href="#using-objc2-xc-test-and-objc2-xc-ui-automation" aria-label="Anchor link for: using-objc2-xc-test-and-objc2-xc-ui-automation">§</a>
+</h1>
+<p>To use the XCTest and XCUIAutomation from rust you declare the class and use
+<code>ctor</code> to register the class. This is a <code>#![no_main]</code> rust binary. The actual test here will:</p>
+<ul>
+<li>Start the app (possibly with a <code>LLVM_PROFILE_FILE</code> environment variable set).</li>
+<li>It will tap on the one and only text field</li>
+<li>Type some text into the <code>UITextfield</code>.</li>
+<li>Take a screenshot</li>
+<li>Ask siri a question from plain text</li>
+<li>Tap the home button - This will exit siri.</li>
+<li>Tap the home button again - This will background the app (triggering an
+<code>__llvm_profile_write_file</code> for code coverage).</li>
+</ul>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="rust"><span class="giallo-l"><span>#</span><span>!</span><span>[</span><span>no_main</span><span>]</span><span style="color: light-dark(#6A737D, #6A737D);"> //</span><span style="color: light-dark(#6A737D, #6A737D);"> Required, we build this with `-bundle`.</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span><span style="color: light-dark(#6F42C1, #B392F0);">ClassType</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadOnly</span><span>,</span><span> define_class</span><span>}</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    NSSearchPathDirectory</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSSearchPathDomainMask</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSSearchPathForDirectoriesInDomains</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    NSDictionary</span><span>,</span><span> ns_string</span><span>,</span></span>
+<span class="giallo-l"><span>}</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_xc_test</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">XCTestCase</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_xc_ui_automation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>{</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    XCUIApplication</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> XCUIDevice</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> XCUIElementTypeQueryProvider</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> XCUIScreenshot</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    XCUIScreenshotProviding</span><span>,</span></span>
+<span class="giallo-l"><span>}</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">define_class!</span><span>(</span></span>
+<span class="giallo-l"><span>    #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>super </span><span style="color: light-dark(#D73A49, #F97583);">=</span><span style="color: light-dark(#6F42C1, #B392F0);"> XCTestCase</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span>    #</span><span>[</span><span>thread_kind </span><span style="color: light-dark(#D73A49, #F97583);">=</span><span style="color: light-dark(#6F42C1, #B392F0);"> MainThreadOnly</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    struct</span><span style="color: light-dark(#6F42C1, #B392F0);"> TestCase</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    impl</span><span style="color: light-dark(#6F42C1, #B392F0);"> TestCase</span><span> {</span></span>
+<span class="giallo-l"><span>        #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>method</span><span>(</span><span>setUp</span><span>)</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> set_up</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">            //</span><span style="color: light-dark(#6A737D, #6A737D);"> Test setup code in here.</span></span>
+<span class="giallo-l"><span>        }</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>        #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>method</span><span>(</span><span>tearDown</span><span>)</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> tear_down</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">            //</span><span style="color: light-dark(#6A737D, #6A737D);"> Test teardown code in here.</span></span>
+<span class="giallo-l"><span>        }</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>        #</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span>(</span><span>method</span><span>(</span><span>testSimple</span><span>)</span><span>)</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> test_simple</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> app</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> XCUIApplication</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">mtm</span><span>(</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">            //</span><span style="color: light-dark(#6A737D, #6A737D);"> SIMCTL_CHILD_DINGHY_LLVM_PROFILE_FILE</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            if</span><span style="color: light-dark(#D73A49, #F97583);"> let</span><span style="color: light-dark(#6F42C1, #B392F0);"> Ok</span><span>(</span><span>val</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">env</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">var</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">DINGHY_LLVM_PROFILE_FILE</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">                let</span><span> envs</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">rc</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Retained</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSDictionary</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSString</span><span>&gt;</span><span>&gt;</span><span style="color: light-dark(#D73A49, #F97583);"> =</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">                    NSDictionary</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_slices</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">                        &amp;</span><span>[</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">                        ns_string!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">LLVM_PROFILE_FILE</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">                        ns_string!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">LLVM_PROFILE_VERBOSE_ERRORS</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>,</span></span>
+<span class="giallo-l"><span>                        ]</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">                        &amp;</span><span>[</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_str</span><span>(</span><span>val</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">as_str</span><span>(</span><span>)</span><span>)</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> ns_string!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">1</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>]</span><span>,</span></span>
+<span class="giallo-l"><span>                    )</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>                app</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">setLaunchEnvironment</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span>envs</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            }</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>            app</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">launch</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> text_view</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> app</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">textFields</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">element</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            text_view</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">tap</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            text_view</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">typeText</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_str</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);"> THIS TEXT IS FROM XCTEST</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> device</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> XCUIDevice</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">sharedDevice</span><span>(</span><span style="color: light-dark(#005CC5, #79B8FF);">self</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">mtm</span><span>(</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            let</span><span> siri</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> device</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">siriService</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            siri</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">activateWithVoiceRecognitionText</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_str</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">What is the capital of germany?</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">            std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">thread</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">sleep</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">time</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Duration</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_millis</span><span>(</span><span style="color: light-dark(#005CC5, #79B8FF);">1000</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">            save_screenshot</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span>app</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">screenshot</span><span>(</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>            device</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">pressButton</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_xc_ui_automation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">XCUIDeviceButton</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Home</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            device</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">pressButton</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_xc_ui_automation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">XCUIDeviceButton</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Home</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>        }</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">///</span><span style="color: light-dark(#6A737D, #6A737D);"> Load and initialize the class such that XCTest can see it.</span></span>
+<span class="giallo-l"><span>#</span><span>[</span><span>ctor</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>ctor</span><span>]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span style="color: light-dark(#D73A49, #F97583);"> fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> setup</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> _</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> TestCase</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">class</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>}</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> save_screenshot</span><span>(</span><span>screenshot</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#D73A49, #F97583);"> &amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">XCUIScreenshot</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> path</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> NSSearchPathForDirectoriesInDomains</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">        NSSearchPathDirectory</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">DocumentDirectory</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">        NSSearchPathDomainMask</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">UserDomainMask</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#005CC5, #79B8FF);">        true</span><span>,</span></span>
+<span class="giallo-l"><span>    )</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    if</span><span style="color: light-dark(#D73A49, #F97583);"> let</span><span style="color: light-dark(#6F42C1, #B392F0);"> Some</span><span>(</span><span>path</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> path</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">firstObject</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        let</span><span> path</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> path</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">to_string</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        let</span><span> path</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">path</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Path</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span>path</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">join</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">format!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">screenshot.png</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        let</span><span> res</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> screenshot</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            .</span><span style="color: light-dark(#6F42C1, #B392F0);">PNGRepresentation</span><span>(</span><span>)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            .</span><span style="color: light-dark(#6F42C1, #B392F0);">writeToFile_atomically</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">NSString</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_str</span><span>(</span><span>path</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">to_str</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap</span><span>(</span><span>)</span><span>)</span><span>,</span><span style="color: light-dark(#005CC5, #79B8FF);"> false</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">        assert!</span><span>(</span><span>res</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">failed writing screenshot</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"><span>}</span></span></code></pre><h1 id="bundling-the-xctests">Bundling the XCTests<a class="zola-anchor" href="#bundling-the-xctests" aria-label="Anchor link for: bundling-the-xctests">§</a>
+</h1>
+<p>Bundling the XCTest into an "iOS app" is a lot more difficult. We need:</p>
+<ul>
+<li><code>build.rs</code></li>
+<li><code>ui_tests.xctestconfiguration</code> - this is generated from
+<code>ui_tests.xctestconfiguration.base</code> with some <code>sed</code> text replacements.</li>
+<li><code>RustUITests.app</code> and a <code>Info.plist</code></li>
+<li><code>DinghyUITests.xctest/Info.plist</code>.</li>
+</ul>
+<p>Where's what the directory structure looks like with all these:</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="shellscript"><span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">$</span><span style="color: light-dark(#032F62, #9ECBFF);"> tree</span></span>
+<span class="giallo-l"><span style="color: light-dark(#005CC5, #79B8FF);">.</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Cargo.lock</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Cargo.toml</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Makefile</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> RustUITests.app</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Frameworks</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Info.plist</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> PlugIns</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> │  </span><span style="color: light-dark(#032F62, #9ECBFF);"> └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> DinghyUITests.xctest</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> │  </span><span style="color: light-dark(#032F62, #9ECBFF);">     ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Info.plist</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> │  </span><span style="color: light-dark(#032F62, #9ECBFF);">     └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> ui_tests</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> XCTRunner</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> RustApp.app</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Info.plist</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> use-objc2-xc-ui-automation</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> src</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> main.rs</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> stdout.txt</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> ui_tests</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> build.rs</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> Cargo.toml</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> src</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> │  </span><span style="color: light-dark(#032F62, #9ECBFF);"> └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> main.rs</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> ├──</span><span style="color: light-dark(#032F62, #9ECBFF);"> ui_tests.xctestconfiguration</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">│  </span><span style="color: light-dark(#032F62, #9ECBFF);"> └──</span><span style="color: light-dark(#032F62, #9ECBFF);"> ui_tests.xctestconfiguration.base</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">└──</span><span style="color: light-dark(#032F62, #9ECBFF);"> ui_tests.png</span></span></code></pre>
+<p>The makefile that wraps these things is a bit chaotic. But the general steps are:</p>
+<ul>
+<li>Build the <code>ui_tests</code> binary.</li>
+<li>Copy it into the <code>RustUITests.app/Plugins/DinghyUITests.xctest/</code> directory.</li>
+<li>Copy a number of frameworks from the
+<code>IPhoneSimulator.platform/Developer/Library/Frameworks</code> from the xcode SDKs
+into the <code>RustUITests.app/Frameworks</code> directory</li>
+<li>Install the app to be tested in the iOS simulator</li>
+<li>Install the UITest app into the iOS simulator</li>
+<li>Get both of their app containers (<code>xcrun simctl get_container</code>)</li>
+<li>Do a <code>sed</code> replacement on the container path for the xctest.configuration</li>
+<li>Launch the <code>RustUITests</code> app with <code>SIMCTL_CHILD_LLVM_PROFILE_FILE=</code>
+and <code>SIMCTL_CHILD_DINGHY_LLVM_PROFILE_FILE</code> to enable code coverage.</li>
+</ul>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="make"><span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-build</span><span>:</span></span>
+<span class="giallo-l"><span>	cargo build -p ui_test</span><span>s</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-bundle-tools</span><span>:</span><span> ui-tests-build</span></span>
+<span class="giallo-l"><span>	cp </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> xcode-select --print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Platforms/IPhoneSimulator.platform/Developer/Library/Xcode/Agents/XCTRunner.app/XCTRunner                ./RustUITests.app</span><span>/</span></span>
+<span class="giallo-l"><span>	cp -r </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> xcode-select --print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Platforms/IPhoneSimulator.platform/Developer/Library/Frameworks                                       ./RustUITests.app</span><span>/</span></span>
+<span class="giallo-l"><span>	cp -r </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> xcode-select --print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Platforms/IPhoneSimulator.platform/Developer/Library/PrivateFrameworks/XCTestCore.framework           ./RustUITests.app/Frameworks</span><span>/</span></span>
+<span class="giallo-l"><span>	cp -r </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> xcode-select --print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Platforms/IPhoneSimulator.platform/Developer/Library/PrivateFrameworks/XCTestSupport.framework        ./RustUITests.app/Frameworks</span><span>/</span></span>
+<span class="giallo-l"><span>	cp -r </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> xcode-select --print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Platforms/IPhoneSimulator.platform/Developer/Library/PrivateFrameworks/XCUnit.framework               ./RustUITests.app/Frameworks</span><span>/</span></span>
+<span class="giallo-l"><span>	cp -r </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> xcode-select --print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Platforms/IPhoneSimulator.platform/Developer/Library/PrivateFrameworks/XCTAutomationSupport.framework ./RustUITests.app/Frameworks</span><span>/</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-bundle</span><span>:</span><span> ui-tests-bundle-tools</span></span>
+<span class="giallo-l"><span>	cp ./target/aarch64-apple-ios-sim/debug/ui_tests  ./RustUITests.app/Plugins/DinghyUITests.xctest</span><span>/</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-install</span><span>:</span><span> ui-tests-bundle</span></span>
+<span class="giallo-l"><span>	xcrun simctl install </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>EMULATOR</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> RustUITests.app</span><span>/</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>XCWRAPPER_ID</span><span>=</span><span>com.simlay.net.DinghyUITests.xctrunner</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>GET_CONTAINER</span><span>=</span><span>xcrun simctl get_app_container </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>EMULATOR</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"><span>DINGHY_CONTAINER_CMD</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>GET_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>WRAPPER_ID</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"><span>DINGHY_CONTAINER</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>DINGHY_CONTAINER_CMD</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);"> data</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>XCTEST_CONTAINER_CMD</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>GET_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>XCWRAPPER_ID</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"><span>XCTEST_CONTAINER</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>XCTEST_CONTAINER_CMD</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);"> data</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-xctest-configuration</span><span>:</span><span> ui-tests-install</span></span>
+<span class="giallo-l"><span>	cat ui_tests/ui_tests.xctestconfiguration.base | </span><span style="color: light-dark(#005CC5, #79B8FF);">\</span></span>
+<span class="giallo-l"><span>		sed &quot;s:UI_TEST_WRAPPER_CONTAINER:</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>XCTEST_CONTAINER_CMD</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>:g&quot; | </span><span style="color: light-dark(#005CC5, #79B8FF);">\</span></span>
+<span class="giallo-l"><span>		sed &quot;s:WRAPPER_APP_CONTAINER:</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>DINGHY_CONTAINER_CMD</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>:g&quot; | </span><span style="color: light-dark(#005CC5, #79B8FF);">\</span></span>
+<span class="giallo-l"><span>		sed &quot;s:WRAPPER_APP_ID:</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>WRAPPER_ID</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>:g&quot; </span><span style="color: light-dark(#005CC5, #79B8FF);">\</span></span>
+<span class="giallo-l"><span>		&gt; ui_tests/ui_tests.xctestconfiguratio</span><span>n</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>LAUNCH</span><span>=</span><span>xcrun simctl launch --console --terminate-running-process </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>EMULATOR</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-run</span><span>:</span><span> install ui-tests-install ui-tests-xctest-configuration</span></span>
+<span class="giallo-l"><span>	SIMCTL_CHILD_DINGHY_LLVM_PROFILE_FILE=&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>DINGHY_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Documents/dinghy.profraw&quot; SIMCTL_CHILD_LLVM_PROFILE_FILE=&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>XCTEST_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Documents/xctrunner.profraw&quot; </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>LAUNCH</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span style="color: light-dark(#032F62, #9ECBFF);"> $(</span><span>XCWRAPPER_ID</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> 2&gt;&amp;1 | tee </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>PWD</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/stdout.tx</span><span>t</span></span>
+<span class="giallo-l"><span>	make ui-tests-cp-screensho</span><span>t</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-cp-screenshot</span><span>:</span></span>
+<span class="giallo-l"><span>	cp &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>XCTEST_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Documents/screenshot.png&quot; ui_tests.pn</span><span>g</span></span>
+<span class="giallo-l"><span>	sips -Z 640 ui_tests.pn</span><span>g</span></span></code></pre>
+<p>Throw this all together and <code>make ui-tests-run</code> should bundle up both apps,
+install them into the simulator, and run the XCTests. Generally, after
+<code>cargo build</code> finishes, this still takes about 10 seconds to bundle,
+install and run. More if there is an error in the XCTests.</p>
+<p>At the end of the <code>ui-tests-run</code> rule, it calls <code>make ui-tests-cp-screenshot</code>.
+This copies the created screenshot from the app's data directory to the local
+one and compresses the image. I've compressed the image quite but you can get
+the gist:</p>
+<p><img src="../../posts/2026-01-use-objc2-xc-ui-automation/ui_tests.png" alt="" /></p>
+<h2 id="test-coverage-reports">Test Coverage reports<a class="zola-anchor" href="#test-coverage-reports" aria-label="Anchor link for: test-coverage-reports">§</a>
+</h2>
+<p>This is a bit of an aside but if we're going this far, we might as well get
+test coverage from the App and the UI Test App. To do this, you need <code>"-C",      "instrument-coverage"</code> as a rust flag and set the environment variable of
+<code>LLVM_PROFILE_FILE</code> for both the XCTest app and the app to be tested. This
+is why there is are environment variables of:
+<code>SIMCTL_CHILD_DINGHY_LLVM_PROFILE_FILE</code> and
+<code>SIMCTL_CHILD_LLVM_PROFILE_FILE</code> which both point to the data path of
+their respective app containers.</p>
+<p>I have spent a lot of time trying to get the <a rel="external" href="https://clang.llvm.org/docs/SourceBasedCodeCoverage.html#running-the-instrumented-program">incremental instrumentation
+(<code>%c</code>)</a>
+but have been unsuccessful. The work around for this is to add a notification
+handler for <code>UIApplicationDidEnterBackgroundNotification</code> to call
+<code>__llvm_profile_write_file</code>. This is pretty hacky but when the app is
+backgrounded, it writes the profile file to <code>LLVM_PROFILE_FILE</code>.</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="rust"><span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> set_llvm_profile_write</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    if</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">env</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">var</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">LLVM_PROFILE_FILE</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">is_ok</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        let</span><span> _will_terminate_observer</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> create_observer</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            &amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSNotificationCenter</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">defaultCenter</span><span>(</span><span>)</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            unsafe</span><span> {</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2_ui_kit</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">UIApplicationDidEnterBackgroundNotification</span><span> }</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">            move</span><span style="color: light-dark(#D73A49, #F97583);"> |</span><span>_notification</span><span style="color: light-dark(#D73A49, #F97583);">|</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">                unsafe</span><span style="color: light-dark(#D73A49, #F97583);"> extern</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">C</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span> {</span></span>
+<span class="giallo-l"><span>                    safe</span><span style="color: light-dark(#D73A49, #F97583);"> fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> __llvm_profile_write_file</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> -&gt;</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">ffi</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>c_int</span><span>;</span></span>
+<span class="giallo-l"><span>                }</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">                let</span><span> res</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> __llvm_profile_write_file</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">                assert_eq!</span><span>(</span><span>res</span><span>,</span><span style="color: light-dark(#005CC5, #79B8FF);"> 0</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>            }</span><span>,</span></span>
+<span class="giallo-l"><span>        )</span><span>;</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"><span>}</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> create_observer</span><span>(</span></span>
+<span class="giallo-l"><span>    center</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#D73A49, #F97583);"> &amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSNotificationCenter</span><span>,</span></span>
+<span class="giallo-l"><span>    name</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#D73A49, #F97583);"> &amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSNotificationName</span><span>,</span></span>
+<span class="giallo-l"><span>    handler</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#D73A49, #F97583);"> impl</span><span style="color: light-dark(#6F42C1, #B392F0);"> Fn</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#6F42C1, #B392F0);">objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSNotification</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> +</span><span> &#39;</span><span style="color: light-dark(#6F42C1, #B392F0);">static</span><span>,</span></span>
+<span class="giallo-l"><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> -&gt;</span><span style="color: light-dark(#6F42C1, #B392F0);"> objc2</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">rc</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Retained</span><span>&lt;</span><span>objc2</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>runtime</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">ProtocolObject</span><span>&lt;</span><span style="color: light-dark(#D73A49, #F97583);">dyn</span><span> objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSObjectProtocol</span><span>&gt;</span><span>&gt;</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> block</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> block2</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">RcBlock</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        move</span><span style="color: light-dark(#D73A49, #F97583);"> |</span><span>notification</span><span style="color: light-dark(#D73A49, #F97583);">:</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">ptr</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NonNull</span><span>&lt;</span><span>objc2_foundation</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">NSNotification</span><span>&gt;</span><span style="color: light-dark(#D73A49, #F97583);">|</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">            handler</span><span>(</span><span style="color: light-dark(#D73A49, #F97583);">unsafe</span><span> {</span><span> notification</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">as_ref</span><span>(</span><span>)</span><span> }</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>        }</span><span>,</span></span>
+<span class="giallo-l"><span>    )</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    unsafe</span><span> {</span><span> center</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">addObserverForName_object_queue_usingBlock</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">Some</span><span>(</span><span>name</span><span>)</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> None</span><span>,</span><span style="color: light-dark(#6F42C1, #B392F0);"> None</span><span>,</span><span style="color: light-dark(#D73A49, #F97583);"> &amp;</span><span>block</span><span>)</span><span> }</span></span>
+<span class="giallo-l"><span>}</span></span>
+<span class="giallo-l"></span></code></pre>
+<p>With that in mind, we can make the <code>ui-tests-cov</code> just depend on <code>ui-tests-run</code>.</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="make"><span class="giallo-l"><span>LLVM_PROFDATA</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span style="color: light-dark(#005CC5, #79B8FF);">shell</span><span style="color: light-dark(#032F62, #9ECBFF);"> rustc --print sysroot</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/lib/rustlib/aarch64-apple-darwin/bin/llvm-profdata</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>COV_IGNORE_LIST</span><span>=</span><span>--ignore-filename-regex=&#39;/.cargo/registry&#39; --ignore-filename-regex=&#39;/.rustup&#39; --ignore-filename-regex=&#39;/objc2&#39;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span>COV_REPORT</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>LLVM_COV</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> report -Xdemangler=rustfilt --use-color   </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>COV_IGNORE_LIST</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> -instr-profile</span></span>
+<span class="giallo-l"><span>COV_EXPORT</span><span>=</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>LLVM_COV</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> export -Xdemangler=rustfilt --format lcov </span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>COV_IGNORE_LIST</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> -instr-profile</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">ui-tests-cov</span><span>:</span><span> ui-tests-run</span></span>
+<span class="giallo-l"><span>	mkdir -p target/co</span><span>v</span></span>
+<span class="giallo-l"><span>	cp &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>XCTEST_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Documents/xctrunner.profraw&quot; ./target/cov/xctrunner.profra</span><span>w</span></span>
+<span class="giallo-l"><span>	cp &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">$(</span><span>DINGHY_CONTAINER</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>/Documents/dinghy.profraw&quot; ./target/cov/dinghy.profra</span><span>w</span></span>
+<span class="giallo-l"><span>	du -hs ./target/cov/*.profra</span><span>w</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">	$(</span><span>LLVM_PROFDATA</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>  merge -sparse ./target/cov/xctrunner.profraw -o ./target/cov/xctrunner.profdat</span><span>a</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">	$(</span><span>LLVM_PROFDATA</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span>  merge -sparse    ./target/cov/dinghy.profraw -o ./target/cov/dinghy.profdat</span><span>a</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">	$(</span><span>COV_REPORT</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> ./target/cov/xctrunner.profdata ./target/aarch64-apple-ios-sim/debug/ui_test</span><span>s</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">	$(</span><span>COV_REPORT</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> ./target/cov/dinghy.profdata    ./target/aarch64-apple-ios-sim/debug/use-objc2-xc-ui-automatio</span><span>n</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">	$(</span><span>COV_EXPORT</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> ./target/cov/xctrunner.profdata ./target/aarch64-apple-ios-sim/debug/ui_tests        &gt; ./target/cov/xctrunner-lcov.inf</span><span>o</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">	$(</span><span>COV_EXPORT</span><span style="color: light-dark(#032F62, #9ECBFF);">)</span><span> ./target/cov/dinghy.profdata    ./target/aarch64-apple-ios-sim/debug/use-objc2-xc-ui-automation &gt; ./target/cov/dinghy-lcov.inf</span><span>o</span></span>
+<span class="giallo-l"><span>	genhtml ./target/cov/dinghy-lcov.info ./target/cov/xctrunner-lcov.info -o ./target/cov</span><span>/</span></span>
+<span class="giallo-l"></span></code></pre>
+<p>Assuming you've got the <code>genhtml</code> installed, this will generate a coverage
+report html in <code>target/cov/index.html</code>.</p>
+<h2 id="build-rs">build.rs<a class="zola-anchor" href="#build-rs" aria-label="Anchor link for: build-rs">§</a>
+</h2>
+<p>The <code>build.rs</code> is something you'll probably copy from somewhere else (just like
+I did). Notably you need to a to have it link against the testing
+frameworks. Also because this requires the <code>ui_tests</code> to be in it's own crate
+in the workspace.</p>
+<pre class="giallo" style="color-scheme: light dark; color: light-dark(#24292E, #E1E4E8); background-color: light-dark(#FFFFFF, #24292E);" ><code data-lang="rust"><span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">//</span><span style="color: light-dark(#6A737D, #6A737D);">! Allow linking to XCTest in the fashion that it expects.</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span>env</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">use</span><span style="color: light-dark(#6F42C1, #B392F0);"> std</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">process</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">Command</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> xcode_select_developer_dir</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> -&gt;</span><span style="color: light-dark(#6F42C1, #B392F0);"> Option</span><span>&lt;</span><span style="color: light-dark(#6F42C1, #B392F0);">String</span><span>&gt;</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> output</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> Command</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">new</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">xcode-select</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        .</span><span style="color: light-dark(#6F42C1, #B392F0);">arg</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">--print-path</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        .</span><span style="color: light-dark(#6F42C1, #B392F0);">output</span><span>(</span><span>)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        .</span><span style="color: light-dark(#6F42C1, #B392F0);">ok</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">?</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    if</span><span style="color: light-dark(#D73A49, #F97583);"> !</span><span>output</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span>status</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">success</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        return</span><span style="color: light-dark(#6F42C1, #B392F0);"> None</span><span>;</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span style="color: light-dark(#D73A49, #F97583);"> mut</span><span> stdout</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> output</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span>stdout</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    if</span><span style="color: light-dark(#D73A49, #F97583);"> let</span><span style="color: light-dark(#6F42C1, #B392F0);"> Some</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">b</span><span style="color: light-dark(#032F62, #9ECBFF);">&#39;</span><span style="color: light-dark(#005CC5, #79B8FF);">\</span><span style="color: light-dark(#005CC5, #79B8FF);">n</span><span style="color: light-dark(#032F62, #9ECBFF);">&#39;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> stdout</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">last</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        let</span><span> _</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> stdout</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">pop</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>    }</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    Some</span><span>(</span><span style="color: light-dark(#6F42C1, #B392F0);">String</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">from_utf8</span><span>(</span><span>stdout</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap</span><span>(</span><span>)</span><span>)</span></span>
+<span class="giallo-l"><span>}</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">fn</span><span style="color: light-dark(#6F42C1, #B392F0);"> main</span><span>(</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> The script doesn&#39;t depend on our code</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rerun-if-changed=build.rs</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> developer_dir</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> xcode_select_developer_dir</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> developer_dir</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> developer_dir</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        .</span><span style="color: light-dark(#6F42C1, #B392F0);">as_deref</span><span>(</span><span>)</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">        .</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap_or</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">/Applications/Xcode.app/Contents/Developer</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> os</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> env</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">var</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">CARGO_CFG_TARGET_OS</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap</span><span>(</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> abi</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#6F42C1, #B392F0);"> env</span><span style="color: light-dark(#D73A49, #F97583);">::</span><span style="color: light-dark(#6F42C1, #B392F0);">var</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">CARGO_CFG_TARGET_ABI</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> abi</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span> abi</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">as_deref</span><span>(</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);">.</span><span style="color: light-dark(#6F42C1, #B392F0);">unwrap_or</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#D73A49, #F97583);">    let</span><span> sdk_name</span><span style="color: light-dark(#D73A49, #F97583);"> =</span><span style="color: light-dark(#D73A49, #F97583);"> match</span><span> (</span><span style="color: light-dark(#D73A49, #F97583);">&amp;</span><span style="color: light-dark(#D73A49, #F97583);">*</span><span>os</span><span>,</span><span> abi</span><span>)</span><span> {</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">macos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">MacOSX</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">ios</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">iPhoneOS</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">ios</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">sim</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">iPhoneSimulator</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">        //</span><span style="color: light-dark(#6A737D, #6A737D);"> Mac Catalyst uses the macOS SDK</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">ios</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">macabi</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">MacOSX</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">tvos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">AppleTVOS</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">tvos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">sim</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">AppleTVSimulator</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">visionos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">XROS</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">visionos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">sim</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">XRSimulator</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">watchos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">WatchOS</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">watchos</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">sim</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#032F62, #9ECBFF);"> &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">WatchSimulator</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>,</span></span>
+<span class="giallo-l"><span>        (</span><span>os</span><span>,</span><span> abi</span><span>)</span><span style="color: light-dark(#D73A49, #F97583);"> =&gt;</span><span style="color: light-dark(#6F42C1, #B392F0);"> unreachable!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">invalid os &#39;</span><span style="color: light-dark(#032F62, #9ECBFF);">{</span><span style="color: light-dark(#032F62, #9ECBFF);">os</span><span style="color: light-dark(#032F62, #9ECBFF);">}</span><span style="color: light-dark(#032F62, #9ECBFF);">&#39; / abi &#39;</span><span style="color: light-dark(#032F62, #9ECBFF);">{</span><span style="color: light-dark(#032F62, #9ECBFF);">abi</span><span style="color: light-dark(#032F62, #9ECBFF);">}</span><span style="color: light-dark(#032F62, #9ECBFF);">&#39; combination for Apple target</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>,</span></span>
+<span class="giallo-l"><span>    }</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> XCTest and XCUIAutomation live inside:</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> `/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks`</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">        &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-search=framework=</span><span style="color: light-dark(#032F62, #9ECBFF);">{</span><span style="color: light-dark(#032F62, #9ECBFF);">developer_dir</span><span style="color: light-dark(#032F62, #9ECBFF);">}</span><span style="color: light-dark(#032F62, #9ECBFF);">/Platforms/</span><span style="color: light-dark(#032F62, #9ECBFF);">{</span><span style="color: light-dark(#032F62, #9ECBFF);">sdk_name</span><span style="color: light-dark(#032F62, #9ECBFF);">}</span><span style="color: light-dark(#032F62, #9ECBFF);">.platform/Developer/Library/Frameworks</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span></span>
+<span class="giallo-l"><span>    )</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span></span>
+<span class="giallo-l"><span style="color: light-dark(#032F62, #9ECBFF);">        &quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-search=native=</span><span style="color: light-dark(#032F62, #9ECBFF);">{</span><span style="color: light-dark(#032F62, #9ECBFF);">developer_dir</span><span style="color: light-dark(#032F62, #9ECBFF);">}</span><span style="color: light-dark(#032F62, #9ECBFF);">/Platforms/</span><span style="color: light-dark(#032F62, #9ECBFF);">{</span><span style="color: light-dark(#032F62, #9ECBFF);">sdk_name</span><span style="color: light-dark(#032F62, #9ECBFF);">}</span><span style="color: light-dark(#032F62, #9ECBFF);">.platform/Developer/usr/lib</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span></span>
+<span class="giallo-l"><span>    )</span><span>;</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> Configure the test binary as a bundle instead.</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-bundle</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> + #![no_main] and #[ctor]</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> + maybe -bundle_loader app_under_test?</span></span>
+<span class="giallo-l"></span>
+<span class="giallo-l"><span style="color: light-dark(#6A737D, #6A737D);">    //</span><span style="color: light-dark(#6A737D, #6A737D);"> TODO: Are these necessary?</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-Xlinker</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-debug_variant</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-Xlinker</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-export_dynamic</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-Xlinker</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span style="color: light-dark(#6F42C1, #B392F0);">    println!</span><span>(</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span style="color: light-dark(#032F62, #9ECBFF);">cargo:rustc-link-arg-bins=-no_deduplicate</span><span style="color: light-dark(#032F62, #9ECBFF);">&quot;</span><span>)</span><span>;</span></span>
+<span class="giallo-l"><span>}</span></span></code></pre><h1 id="caveats">Caveats<a class="zola-anchor" href="#caveats" aria-label="Anchor link for: caveats">§</a>
+</h1>
+<p>Getting the exit status of any running iOS app is not a simple task.
+<a rel="external" href="https://github.com/sonos/dinghy/"><code>cargo-dinghy</code></a> gets the exit status by
+spawning the application in debug mode, attaching and running the process via
+the debugger. This has been described as "more or less cursed". For this
+reason, I suggest the hack of copying the screenshot(s) out of the XCTest app's
+data directory. If the <code>cp</code> fails, the tests have failed.</p>
+<p>I got the <code>xctestconfiguration</code> by creating an Xcode project and a little bit
+of reverse engineering throwing in the App's ID and the container path.</p>
+<h1 id="closing-thoughts">Closing thoughts<a class="zola-anchor" href="#closing-thoughts" aria-label="Anchor link for: closing-thoughts">§</a>
+</h1>
+<p>This is a pretty brittle setup and I'm not sure I suggest it in production. One
+can't get the exit status easily, getting this to run on a device is still
+quite unclear - How do I get the data container on device?.</p>
+<p>Once setup, I find the TUI interface for development a lot nicer in general.
+The <code>xcodebuild</code> tooling is just a bit worse than a set of make lines. It
+should be noted that <code>Xcode</code> isn't needed to be open for this at all.</p>
+<p>The other cool thing about this setup is that one can run XCTests against an
+app that's not in the same project. I actually spent a lot of time trying to
+write automation tests against Safari in the simulator (it did not work).</p>
+<p>Shout out to <a rel="external" href="https://github.com/madsmtm/">mads</a> for doing great work on all
+the things in <code>objc2</code>.</p>
+
+
+        
+        
+        
+    </article></div><div class="pagination">
+        <div class="pagination__buttons">
+            
+        </div>
+    </div><footer class="footer">
+                    <div class="footer__inner"><div class="copyright">
+            <span>© 2026 :: Powered by <a href="https://www.getzola.org/">Zola</a></span>
+        </div><script type="text/javascript" src="https://simlay.net/assets/js/main.js"></script></div>
+                    
+                </footer></div>
+        <script data-goatcounter="https://simlay.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script><a rel="me" href="https://hachyderm.io/@simlay" /></body>
+</html>
